@@ -1,14 +1,14 @@
 {
-      "name": "MeowRoBot",
-      "description": "Telegram Group Management Bot.",
-      "logo": "https://te.legra.ph/file/72e135da30a1a349f2844.jpg",
-      "keywords": [
-         "telegram",
-         "modular",
-         "group",
-         "manager",
-         "MeowRoBot"
-      ],   
+   "name": "MeowRoBot",
+   "description": "Telegram Group Management Bot.",
+   "logo": "https://te.legra.ph/file/72e135da30a1a349f2844.jpg",
+   "keywords": [
+      "telegram",
+      "modular",
+      "group",
+      "manager",
+      "MeowRoBot"
+   ],
    "repository": "https://github.com/TheAloneTeam/MeowRoBot",
    "stack": "heroku-24",
    "addons": [
@@ -17,6 +17,17 @@
             "version": "16"
          },
          "plan": "heroku-postgresql"
+      }
+   ],
+   "buildpacks": [
+      {
+         "url": "heroku/python"
+      },
+      {
+         "url": "https://github.com/jonathanong/heroku-buildpack-ffmpeg-latest.git"
+      },
+      {
+         "url": "https://github.com/heroku/heroku-buildpack-activestorage-preview"
       }
    ],
    "env": {
