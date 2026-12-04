@@ -26,6 +26,20 @@ HF_NSFW_API = "https://nexacoders-nexa-api.hf.space/scan"
 API4AI_URL = "https://demo.api4ai.cloud/nsfw/v1/results"
 API4AI_KEY = "a4a-p3htHPSXFeCnvAZ21nLkRtRPGUFFTaJV"
 
+# Strict threshold for porn deletion (adjust to 0.0 if you want any non-zero porn score deleted)
+PORN_DELETE_THRESHOLD = 10.0
+
+
+def is_safe_content(porn: float, hentai: float, sexy: float, api4ai_nsfw: float = 0.0) -> bool:
+    if porn >= PORN_DELETE_THRESHOLD:
+        return False
+    if (porn + hentai + sexy) >= 60.0:
+        return False
+    if api4ai_nsfw >= 60.0:
+        return False
+    return True
+
+
 # Helpers for Pyrogram
 async def is_admin(message: Message, user_id: int):
     if user_id in DRAGONS or user_id in DEV_USERS:
@@ -35,6 +49,7 @@ async def is_admin(message: Message, user_id: int):
         return member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
     except:
         return False
+
 
 async def get_target_user(message: Message):
     if message.reply_to_message:
@@ -50,6 +65,7 @@ async def get_target_user(message: Message):
             return None
     return None
 
+
 async def scan_hf(image_path: str):
     async with httpx.AsyncClient(timeout=TIMEOUT) as client:
         with open(image_path, "rb") as f:
@@ -60,12 +76,18 @@ async def scan_hf(image_path: str):
     if r.status_code != 200:
         raise RuntimeError("HF API failed")
     s = r.json()["scores"]
-    porn, hentai, sexy = s["porn"] * 100, s["hentai"] * 100, s["sexy"] * 100
+    porn = round(s["porn"] * 100, 2)
+    hentai = round(s["hentai"] * 100, 2)
+    sexy = round(s["sexy"] * 100, 2)
     return {
-        "porn": round(porn, 2), "hentai": round(hentai, 2), "sexy": round(sexy, 2),
-        "neutral": round(s["neutral"] * 100, 2), "drawings": round(s["drawings"] * 100, 2),
-        "sfw": (porn + hentai + sexy) < 60
+        "porn": porn,
+        "hentai": hentai,
+        "sexy": sexy,
+        "neutral": round(s["neutral"] * 100, 2),
+        "drawings": round(s["drawings"] * 100, 2),
+        "sfw": is_safe_content(porn, hentai, sexy)
     }
+
 
 async def scan_api4ai(image_path: str):
     async with httpx.AsyncClient(timeout=TIMEOUT) as client:
@@ -79,23 +101,46 @@ async def scan_api4ai(image_path: str):
         raise RuntimeError("API4AI failed")
     data = r.json()
     results = data.get("results", [])
-    if not results: raise RuntimeError("API4AI empty results")
+    if not results:
+        raise RuntimeError("API4AI empty results")
     classes = results[0].get("entities", [])[0].get("classes", {})
     scores = {k: round(v * 100, 2) for k, v in classes.items()}
+    porn = scores.get("porn", 0)
+    hentai = scores.get("hentai", 0)
+    sexy = scores.get("sexual", 0)
+    nsfw_score = scores.get("nsfw", 0)
     return {
-        "porn": scores.get("porn", 0), "hentai": scores.get("hentai", 0), "sexy": scores.get("sexual", 0),
-        "neutral": scores.get("neutral", 0), "drawings": scores.get("drawing", 0),
-        "sfw": scores.get("nsfw", 0) < 60
+        "porn": porn,
+        "hentai": hentai,
+        "sexy": sexy,
+        "neutral": scores.get("neutral", 0),
+        "drawings": scores.get("drawing", 0),
+        "sfw": is_safe_content(porn, hentai, sexy, api4ai_nsfw=nsfw_score)
     }
 
+
 async def get_media_result(message: Message):
-    media = (message.photo or message.video or message.animation or message.sticker or
-             (message.document if message.document and message.document.mime_type == "image/gif" else None))
-    if not media: return {"error": "Unsupported media type"}
+    media = (
+        message.photo
+        or message.video
+        or message.animation
+        or message.sticker
+        or (message.document if message.document and message.document.mime_type == "image/gif" else None)
+    )
+    if not media:
+        return {"error": "Unsupported media type"}
 
     unique_file_id = media.file_unique_id
     cached = await NSFW.find_one({"unique_file_id": unique_file_id})
-    if cached: return cached
+    if cached:
+        # Re-evaluate cached results against current strict porn rule
+        res = cached.get("results", {})
+        cached["sfw"] = is_safe_content(
+            res.get("porn", 0),
+            res.get("hentai", 0),
+            res.get("sexy", 0)
+        )
+        return cached
 
     local_path = None
     try:
@@ -104,36 +149,62 @@ async def get_media_result(message: Message):
         else:
             tmp = await message.download(f"temp/{unique_file_id}")
             local_path = f"temp/{unique_file_id}.jpg"
-            subprocess.run(["ffmpeg", "-i", tmp, "-frames:v", "1", "-q:v", "3", local_path],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-            if os.path.exists(tmp): os.remove(tmp)
-            if not os.path.exists(local_path): return {"error": "ffmpeg failed to extract frame"}
+            subprocess.run(
+                ["ffmpeg", "-i", tmp, "-frames:v", "1", "-q:v", "3", local_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False
+            )
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            if not os.path.exists(local_path):
+                return {"error": "ffmpeg failed to extract frame"}
 
         hf_task = asyncio.create_task(scan_hf(local_path))
         api4ai_task = asyncio.create_task(scan_api4ai(local_path))
         hf_result, api4ai_result = await asyncio.gather(hf_task, api4ai_task, return_exceptions=True)
 
-        if isinstance(hf_result, Exception): hf_result = None
-        if isinstance(api4ai_result, Exception): api4ai_result = None
-        if not hf_result and not api4ai_result: return {"error": "All NSFW engines failed"}
+        if isinstance(hf_result, Exception):
+            hf_result = None
+        if isinstance(api4ai_result, Exception):
+            api4ai_result = None
+        if not hf_result and not api4ai_result:
+            return {"error": "All NSFW engines failed"}
 
         def best(key):
-            return max((hf_result.get(key, 0) if hf_result else 0), (api4ai_result.get(key, 0) if api4ai_result else 0))
+            return max(
+                (hf_result.get(key, 0) if hf_result else 0),
+                (api4ai_result.get(key, 0) if api4ai_result else 0)
+            )
 
-        results = {"porn": best("porn"), "hentai": best("hentai"), "sexy": best("sexy"),
-                   "neutral": best("neutral"), "drawings": best("drawings")}
+        results = {
+            "porn": best("porn"),
+            "hentai": best("hentai"),
+            "sexy": best("sexy"),
+            "neutral": best("neutral"),
+            "drawings": best("drawings")
+        }
+
         sfw = True
-        if hf_result and not hf_result["sfw"]: sfw = False
-        if api4ai_result and not api4ai_result["sfw"]: sfw = False
+        if hf_result and not hf_result["sfw"]:
+            sfw = False
+        if api4ai_result and not api4ai_result["sfw"]:
+            sfw = False
+        if not is_safe_content(results["porn"], results["hentai"], results["sexy"]):
+            sfw = False
 
         doc = {"unique_file_id": unique_file_id, "results": results, "sfw": sfw}
         await NSFW.insert_one(doc)
         if not sfw and NSFW_STORAGE:
-            try: await message.forward(NSFW_STORAGE)
-            except: pass
+            try:
+                await message.forward(NSFW_STORAGE)
+            except:
+                pass
         return doc
     finally:
-        if local_path and os.path.exists(local_path): os.remove(local_path)
+        if local_path and os.path.exists(local_path):
+            os.remove(local_path)
+
 
 @bot.on_message(filters.command("nsfw") & filters.group)
 async def nsfw_cmd(client: bot, message: Message):
@@ -153,6 +224,7 @@ async def nsfw_cmd(client: bot, message: Message):
     else:
         await message.reply("❗ Use only `enable` or `disable`")
 
+
 @bot.on_message(filters.command("nsfwmsg") & filters.group)
 async def nsfw_msg_cmd(client: bot, message: Message):
     if not await is_admin(message, message.from_user.id):
@@ -170,6 +242,7 @@ async def nsfw_msg_cmd(client: bot, message: Message):
         await message.reply("🔕 **NSFW Notification Disabled**")
     else:
         await message.reply("❗ Use only `enable` or `disable`")
+
 
 @bot.on_message(filters.command("nsfwadmin") & filters.group)
 async def nsfw_admin_cmd(client: bot, message: Message):
@@ -189,18 +262,23 @@ async def nsfw_admin_cmd(client: bot, message: Message):
     else:
         await message.reply("❗ Use only `on` or `off`")
 
+
 @bot.on_message(filters.command("nsfwstats") & filters.group)
 async def nsfw_stats_cmd(client: bot, message: Message):
     if not await is_admin(message, message.from_user.id):
         return await message.reply("❗ You must be an admin to view group status.")
 
     doc = await groups.find_one({"_id": message.chat.id}) or {}
-    def icon(v: bool): return "✅" if v else "❌"
-    text = (f"⚙️ **Group Security Status**\n\n"
-            f"🔍 NSFW Scan        : {icon(doc.get('toggle_scan', False))}\n"
-            f"📢 NSFW Alert       : {icon(doc.get('toggle_notify', False))}\n"
-            f"👑 Scan Admins      : {icon(doc.get('scan_admins', False))}\n")
+    def icon(v: bool):
+        return "✅" if v else "❌"
+    text = (
+        f"⚙️ **Group Security Status**\n\n"
+        f"🔍 NSFW Scan        : {icon(doc.get('toggle_scan', False))}\n"
+        f"📢 NSFW Alert       : {icon(doc.get('toggle_notify', False))}\n"
+        f"👑 Scan Admins      : {icon(doc.get('scan_admins', False))}\n"
+    )
     await message.reply(text)
+
 
 @bot.on_message(filters.command("scan"))
 async def scan_cmd(client: bot, message: Message):
@@ -208,25 +286,31 @@ async def scan_cmd(client: bot, message: Message):
         return await message.reply("⚠️ Reply to a media (image, video, GIF, sticker).")
 
     doc = await get_media_result(message.reply_to_message)
-    if "error" in doc: return await message.reply(f"❌ Error: {doc['error']}")
+    if "error" in doc:
+        return await message.reply(f"❌ Error: {doc['error']}")
 
     results, sfw = doc["results"], doc["sfw"]
     header = "**✅ The Content Is Safe.**" if sfw else "**NSFW DETECTED 🔞**"
-    await message.reply(f"{header}\n\n**Details:**\n"
-                         f"Drawings: {results.get('drawings',0):.2f}%\n"
-                         f"Neutral: {results.get('neutral',0):.2f}%\n"
-                         f"P*rn: {results.get('porn',0):.2f}%\n"
-                         f"Hentai: {results.get('hentai',0):.2f}%\n"
-                         f"Sexy: {results.get('sexy',0):.2f}%\n")
+    await message.reply(
+        f"{header}\n\n**Details:**\n"
+        f"Drawings: {results.get('drawings',0):.2f}%\n"
+        f"Neutral: {results.get('neutral',0):.2f}%\n"
+        f"P*rn: {results.get('porn',0):.2f}%\n"
+        f"Hentai: {results.get('hentai',0):.2f}%\n"
+        f"Sexy: {results.get('sexy',0):.2f}%\n"
+    )
+
 
 @bot.on_message((filters.photo | filters.video | filters.animation | filters.sticker) & filters.group, group=-1)
 async def auto_scan_handler(client: bot, message: Message):
-    if not message.from_user: return
+    if not message.from_user:
+        return
     chat_id = message.chat.id
     user_id = message.from_user.id
 
     grp = await groups.find_one({"_id": chat_id})
-    if not grp or not grp.get("toggle_scan", False): return
+    if not grp or not grp.get("toggle_scan", False):
+        return
 
     # Skip approved users
     if user_id in grp.get("users", []):
@@ -237,9 +321,11 @@ async def auto_scan_handler(client: bot, message: Message):
         return
 
     doc = await get_media_result(message)
-    if "error" in doc or doc.get("sfw", True): return
+    if "error" in doc or doc.get("sfw", True):
+        return
 
-    try: await message.delete()
+    try:
+        await message.delete()
     except (MessageDeleteForbidden, RPCError):
         await groups.update_one({"_id": chat_id}, {"$set": {"toggle_scan": False}})
         await message.reply_text("⚠️ I can't delete messages here. NSFW scanning disabled.")
@@ -248,37 +334,60 @@ async def auto_scan_handler(client: bot, message: Message):
     if grp.get("toggle_notify", False):
         warn = await message.reply_text(f"🔞 NSFW content detected & removed, {message.from_user.mention}!")
         await asyncio.sleep(10)
-        try: await warn.delete()
-        except: pass
+        try:
+            await warn.delete()
+        except:
+            pass
 
     if LOG_CHANNEL:
-        log_text = (f"**NSFW DETECTED 🔞**\n\n"
-                    f"User: {message.from_user.mention} ({user_id})\n"
-                    f"Chat: {message.chat.title} ({chat_id})\n")
-        try: await client.send_message(LOG_CHANNEL, log_text)
-        except: pass
+        porn_val = doc.get("results", {}).get("porn", 0)
+        log_text = (
+            f"**NSFW DETECTED 🔞**\n\n"
+            f"User: {message.from_user.mention} ({user_id})\n"
+            f"Chat: {message.chat.title} ({chat_id})\n"
+            f"Porn Score: {porn_val:.2f}%\n"
+        )
+        try:
+            await client.send_message(LOG_CHANNEL, log_text)
+        except:
+            pass
+
 
 @bot.on_message(filters.command("marknsfw") & filters.group)
 async def mark_as_nsfw(client: bot, message: Message):
     if message.from_user.id not in DRAGONS and message.from_user.id not in DEV_USERS:
         return
-    if not message.reply_to_message: return await message.reply("⚠️ Reply to a media message.")
-    media = (message.reply_to_message.photo or message.reply_to_message.video or
-             message.reply_to_message.animation or message.reply_to_message.sticker)
-    if not media: return await message.reply("❌ No media.")
+    if not message.reply_to_message:
+        return await message.reply("⚠️ Reply to a media message.")
+    media = (
+        message.reply_to_message.photo
+        or message.reply_to_message.video
+        or message.reply_to_message.animation
+        or message.reply_to_message.sticker
+    )
+    if not media:
+        return await message.reply("❌ No media.")
     await NSFW.update_one({"unique_file_id": media.file_unique_id}, {"$set": {"sfw": False}}, upsert=True)
     await message.reply("🔞 Marked as NSFW.")
+
 
 @bot.on_message(filters.command("marksfw") & filters.group)
 async def mark_as_sfw(client: bot, message: Message):
     if message.from_user.id not in DRAGONS and message.from_user.id not in DEV_USERS:
         return
-    if not message.reply_to_message: return await message.reply("⚠️ Reply to a media message.")
-    media = (message.reply_to_message.photo or message.reply_to_message.video or
-             message.reply_to_message.animation or message.reply_to_message.sticker)
-    if not media: return await message.reply("❌ No media.")
+    if not message.reply_to_message:
+        return await message.reply("⚠️ Reply to a media message.")
+    media = (
+        message.reply_to_message.photo
+        or message.reply_to_message.video
+        or message.reply_to_message.animation
+        or message.reply_to_message.sticker
+    )
+    if not media:
+        return await message.reply("❌ No media.")
     await NSFW.update_one({"unique_file_id": media.file_unique_id}, {"$set": {"sfw": True}}, upsert=True)
     await message.reply("🟢 Marked as SFW.")
+
 
 @bot.on_message(filters.command("nsfwfree") & filters.group)
 async def approve_user(client: bot, message: Message):
@@ -297,6 +406,7 @@ async def approve_user(client: bot, message: Message):
     await groups.update_one({"_id": message.chat.id}, {"$addToSet": {"users": target.id}}, upsert=True)
     await message.reply(f"🔖 `{target.first_name}` is now approved and ignored from NSFW scanning.")
 
+
 @bot.on_message(filters.command("nsfwunfree") & filters.group)
 async def disapprove_user(client: bot, message: Message):
     if not await is_admin(message, message.from_user.id):
@@ -308,6 +418,7 @@ async def disapprove_user(client: bot, message: Message):
 
     await groups.update_one({"_id": message.chat.id}, {"$pull": {"users": target_id}})
     await message.reply(f"🔖 User `{target_id}` will now be scanned normally again.")
+
 
 @bot.on_message(filters.command("nsfwlist") & filters.group)
 async def list_approved(client: bot, message: Message):
@@ -327,6 +438,7 @@ async def list_approved(client: bot, message: Message):
             text += f"• `{uid}`\n"
     await message.reply(text)
 
+
 @bot.on_message(filters.command("nsfwunfeeall") & filters.group)
 async def disapprove_all(client: bot, message: Message):
     if not await is_admin(message, message.from_user.id):
@@ -334,6 +446,7 @@ async def disapprove_all(client: bot, message: Message):
 
     await groups.update_one({"_id": message.chat.id}, {"$set": {"users": []}})
     await message.reply("🗑️ All approved users have been removed.")
+
 
 __mod_name__ = "NSFW"
 __help__ = """
