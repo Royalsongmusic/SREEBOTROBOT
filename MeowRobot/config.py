@@ -39,7 +39,7 @@ class Config(object):
 
     # Banner image for start message
     START_IMG = os.environ.get(
-        "START_IMG", "https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=800"
+        "START_IMG", "https://tmpfiles.org/wzAhijxP47qx/photo_2026-12-08_11-38-19_7716896173478344704.jpg"
     )
 
     # External APIs
