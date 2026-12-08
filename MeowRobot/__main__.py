@@ -263,31 +263,19 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             first_name = update.effective_user.first_name
             text = PM_START_TEXT.format(escape_markdown(first_name), escape_markdown(BOT_NAME))
             buttons = InlineKeyboardMarkup(get_buttons())
-            # Animated START media: use the direct GIF download URL.
-            start_animation = "https://tmpfiles.org/dl/whApRxg7XIZo/b52fcde3aa134c54ae75d98e2db65097.gif"
             try:
-                await update.effective_message.reply_animation(
-                    animation=start_animation,
+                await update.effective_message.reply_photo(
+                    photo=START_IMG,
                     caption=text,
                     reply_markup=buttons,
                     parse_mode=ParseMode.MARKDOWN,
                 )
-            except Exception as exc:
-                LOGGER.warning("Could not send START animation; falling back to bundled photo: %s", exc)
-                try:
-                    await update.effective_message.reply_photo(
-                        photo=START_IMG,
-                        caption=text,
-                        reply_markup=buttons,
-                        parse_mode=ParseMode.MARKDOWN,
-                    )
-                except Exception as photo_exc:
-                    LOGGER.warning("Could not send START photo either: %s", photo_exc)
-                    await update.effective_message.reply_text(
-                        text=text,
-                        reply_markup=buttons,
-                        parse_mode=ParseMode.MARKDOWN,
-                    )
+            except Exception:
+                await update.effective_message.reply_text(
+                    text=text,
+                    reply_markup=buttons,
+                    parse_mode=ParseMode.MARKDOWN,
+                )
 
     else:
         try:
